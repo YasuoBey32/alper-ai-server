@@ -16,7 +16,7 @@ MODEL_PATH = os.environ.get('MODEL_PATH', 'model/alper.npz')
 TOK_PATH = os.environ.get('TOKENIZER_PATH', 'model/tokenizer.json')
 MODEL_NAME = 'alper-ai'
 
-app = FastAPI(title='Alper AI', version='4.2')
+app = FastAPI(title='Alper AI', version='4.5', docs_url=None, redoc_url=None, openapi_url=None)
 from fastapi.middleware.cors import CORSMiddleware
 app.add_middleware(CORSMiddleware, allow_origins=['*'], allow_methods=['GET', 'POST', 'OPTIONS'], allow_headers=['*'])
 state = {'index': None, 'lm': None, 'errors': []}
@@ -69,6 +69,55 @@ def _authorized(req: Request) -> bool:
     return hmac.compare_digest(got.encode(), API_KEY.encode())
 
 
+# v4.5 security: per-IP rate limit + request size caps (no auth key, since the public web page calls this API)
+RATE_N = int(os.environ.get('ALPER_RATE_N', '20'))        # requests
+RATE_WIN = float(os.environ.get('ALPER_RATE_WIN', '60'))  # per seconds, per IP
+MAX_BODY = 64 * 1024        # bytes
+MAX_MESSAGES = 40
+MAX_CHARS = 4000            # per message
+MAX_SOURCES = 8
+_hits = {}
+_hits_lock = threading.Lock()
+
+
+def _client_ip(req: Request) -> str:
+    # Render/Cloudflare put the real client first in X-Forwarded-For
+    xff = req.headers.get('x-forwarded-for') or ''
+    return (xff.split(',')[0].strip() or (req.client.host if req.client else '?'))[:64]
+
+
+def _rate_ok(ip: str) -> bool:
+    now = time.monotonic()
+    with _hits_lock:
+        if len(_hits) > 5000:   # bound memory
+            for k in [k for k, v in _hits.items() if not v or now - v[-1] > RATE_WIN]:
+                _hits.pop(k, None)
+        q = [t for t in _hits.get(ip, []) if now - t < RATE_WIN]
+        if len(q) >= RATE_N:
+            _hits[ip] = q
+            return False
+        q.append(now)
+        _hits[ip] = q
+        return True
+
+
+@app.middleware('http')
+async def _security(req: Request, call_next):
+    if req.method == 'POST':
+        cl = req.headers.get('content-length')
+        if cl and cl.isdigit() and int(cl) > MAX_BODY:
+            return _err(413, 'İstek çok büyük.', 'request_too_large')
+        if not _rate_ok(_client_ip(req)):
+            r = _err(429, 'Çok fazla istek. Biraz bekleyip tekrar dene.', 'rate_limited')
+            r.headers['Retry-After'] = str(int(RATE_WIN))
+            return r
+    resp = await call_next(req)
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Referrer-Policy'] = 'no-referrer'
+    resp.headers['X-Frame-Options'] = 'DENY'
+    return resp
+
+
 def _err(status, msg, code):
     return JSONResponse({'error': {'message': msg, 'type': code, 'code': code}}, status_code=status)
 
@@ -94,15 +143,35 @@ def models(req: Request):
 async def chat(req: Request):
     if not _authorized(req):
         return _err(401, 'Geçersiz ya da eksik API anahtarı.', 'invalid_api_key')
+    raw = await req.body()
+    if len(raw) > MAX_BODY:
+        return _err(413, 'İstek çok büyük.', 'request_too_large')
     try:
-        body = await req.json()
+        body = json.loads(raw)
     except Exception:
+        return _err(400, 'Geçersiz JSON.', 'invalid_request_error')
+    if not isinstance(body, dict):
         return _err(400, 'Geçersiz JSON.', 'invalid_request_error')
     messages = body.get('messages') or []
     if not isinstance(messages, list) or not messages:
         return _err(400, "'messages' gerekli.", 'invalid_request_error')
+    messages = [m for m in messages[-MAX_MESSAGES:] if isinstance(m, dict)]
+    for m in messages:
+        c = m.get('content')
+        if isinstance(c, str):
+            m['content'] = c[:MAX_CHARS]
+        elif isinstance(c, list):
+            m['content'] = [p for p in c[:20] if isinstance(p, dict)]
+        else:
+            m['content'] = ''
+    if not messages:
+        return _err(400, "'messages' gerekli.", 'invalid_request_error')
     web = body.get('alper_sources') or []
-    temp = float(body.get('temperature', 0.7) or 0.7)
+    web = web[:MAX_SOURCES] if isinstance(web, list) else []
+    try:
+        temp = min(2.0, max(0.0, float(body.get('temperature', 0.7) or 0.7)))
+    except (TypeError, ValueError):
+        temp = 0.7
     stream = bool(body.get('stream'))
     cid, created = 'chatcmpl-' + uuid.uuid4().hex[:24], int(time.time())
     ans = await _answer_fast(messages, web, temp)

@@ -5,7 +5,7 @@
                                                    verbatim from the source sentence; never invented
   open-ended / creative                         -> our from-scratch model, clearly labelled as experimental
 """
-import ast, datetime, operator, random, re
+import ast, datetime, math, operator, random, re
 from zoneinfo import ZoneInfo
 from textnorm import fold
 from search import score_external
@@ -36,17 +36,32 @@ _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, as
         ast.Pow: operator.pow, ast.Mod: operator.mod, ast.USub: operator.neg, ast.UAdd: operator.pos, ast.FloorDiv: operator.floordiv}
 
 
-def _eval(n):
+_MAX_ABS = 10 ** 60   # v4.5: hard cap on any intermediate number (nested powers could exhaust RAM)
+
+
+def _chk(v):
+    if isinstance(v, (int, float)) and abs(v) > _MAX_ABS:
+        raise ValueError('too big')
+    return v
+
+
+def _eval(n, depth=0):
+    if depth > 40:
+        raise ValueError('too deep')
     if isinstance(n, ast.Expression):
-        return _eval(n.body)
-    if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
-        return n.value
+        return _eval(n.body, depth + 1)
+    if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+        return _chk(n.value)
     if isinstance(n, ast.BinOp) and type(n.op) in _OPS:
-        if isinstance(n.op, ast.Pow) and abs(_eval(n.right)) > 100:
-            raise ValueError('too big')
-        return _OPS[type(n.op)](_eval(n.left), _eval(n.right))
+        left, right = _eval(n.left, depth + 1), _eval(n.right, depth + 1)
+        if isinstance(n.op, ast.Pow):
+            if abs(right) > 100:
+                raise ValueError('too big')
+            if abs(left) > 1 and abs(right) * math.log10(abs(left)) > 60:
+                raise ValueError('too big')
+        return _chk(_OPS[type(n.op)](left, right))
     if isinstance(n, ast.UnaryOp) and type(n.op) in _OPS:
-        return _OPS[type(n.op)](_eval(n.operand))
+        return _chk(_OPS[type(n.op)](_eval(n.operand, depth + 1)))
     raise ValueError('bad expr')
 
 
@@ -58,6 +73,8 @@ def arithmetic(text):
     if not m or not re.search(r'\d\s*[-+*/%^]\s*\(?\s*\d', m.group(0)):
         return None
     expr = m.group(0).replace('^', '**')
+    if len(expr) > 200:
+        return None
     try:
         v = _eval(ast.parse(expr, mode='eval'))
     except Exception:
